@@ -10,7 +10,7 @@ use axum::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, header};
 use std::net::{IpAddr, SocketAddr};
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 const USER_ID: HeaderName = HeaderName::from_static("x-user-id");
 const USER_ROLES: HeaderName = HeaderName::from_static("x-user-roles");
@@ -123,7 +123,7 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) ->
         peer
     };
 
-    debug!(
+    info!(
         %peer,
         trusted_proxy,
         %client_ip,
