@@ -1,6 +1,6 @@
 use super::{
     model::RuleSet,
-    source::{RulesSource, RulesSourceError},
+    source::{RulesSource, RulesSourceError, RulesUpdate},
 };
 use crate::refresh::spawn_every;
 use arc_swap::ArcSwapOption;
@@ -8,14 +8,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
+/// Снимок правил и ETag, с которым он был получен.
+///
+/// Правила и ETag лежат раздельно: горячий путь (`get`, вызов на каждый
+/// запрос) читает только правила и не платит за клонирование обёртки с ETag.
+/// Пара остаётся согласованной, потому что писать в неё может только
+/// `refresh`, и только держа `refresh_lock`.
 #[derive(Default)]
 pub struct RulesCache {
-    inner: ArcSwapOption<RuleSet>,
+    rules: ArcSwapOption<RuleSet>,
+    etag: ArcSwapOption<String>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl RulesCache {
-    /// Загружает снапшот правил до старта сервера: возвращает кэш только
-    /// в полностью инициализированном состоянии, либо ошибку загрузки.
     pub async fn load<S: RulesSource>(source: &S) -> Result<Self, RulesSourceError> {
         let cache = Self::default();
         refresh(&cache, source).await?;
@@ -23,13 +29,28 @@ impl RulesCache {
     }
 
     pub fn get(&self) -> Option<Arc<RuleSet>> {
-        self.inner.load_full()
+        self.rules.load_full()
     }
+
     pub fn is_loaded(&self) -> bool {
-        self.inner.load().is_some()
+        self.rules.load().is_some()
     }
+
+    pub fn etag(&self) -> Option<String> {
+        self.etag.load_full().map(|etag| (*etag).clone())
+    }
+
+    /// Только для тестов: в рантайме снимок ставит `refresh` вместе с ETag.
+    /// Публичный `set` без версии означал бы, что следующий рефреш пойдёт
+    /// без `If-None-Match` и заново скачает тело.
+    #[cfg(test)]
     pub fn set(&self, rules: RuleSet) {
-        self.inner.store(Some(Arc::new(rules)))
+        self.set_versioned(rules, None);
+    }
+
+    fn set_versioned(&self, rules: RuleSet, etag: Option<String>) {
+        self.rules.store(Some(Arc::new(rules)));
+        self.etag.store(etag.map(Arc::new));
     }
 }
 
@@ -37,27 +58,60 @@ pub async fn refresh<S: RulesSource>(
     cache: &RulesCache,
     source: &S,
 ) -> Result<(), RulesSourceError> {
-    let started = std::time::Instant::now();
+    let _guard = cache.refresh_lock.lock().await;
 
-    let rules = source
-        .load()
+    let started = std::time::Instant::now();
+    let current_etag = cache.etag();
+
+    let update = source
+        .load(current_etag.as_deref())
         .await
         .inspect_err(|e| {
-            warn!(error = %e, had_snapshot = cache.is_loaded(), "rules refresh failed, keeping previous snapshot");
+            warn!(
+                error = %e,
+                had_snapshot = cache.is_loaded(),
+                "rules refresh failed, keeping previous snapshot"
+            );
         })?;
 
-    let roles = rules.roles.len();
-    let endpoints: usize = rules.roles.values().map(Vec::len).sum();
-    let public_endpoints = rules.public.len();
+    match update {
+        RulesUpdate::NotModified => {
+            if !cache.is_loaded() {
+                return Err(RulesSourceError::NotModifiedWithoutSnapshot);
+            }
 
-    cache.set(rules);
-    info!(
-        roles,
-        endpoints,
-        public_endpoints,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "rules refreshed"
-    );
+            if current_etag.is_none() {
+                warn!("rules source returned 304 for an unconditional request");
+            }
+
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "rules unchanged"
+            );
+        }
+
+        RulesUpdate::Modified { rules, etag } => {
+            // 200 означает «вот тело»: применяем его всегда, даже если ETag
+            // совпал с прежним. ETag экономит только загрузку тела, а
+            // сравнение версий на нашей стороне превращалось в режим, где
+            // источник с неизменным ETag никогда не обновлял бы правила.
+            let roles = rules.roles.len();
+            let endpoints: usize = rules.roles.values().map(Vec::len).sum();
+            let public_endpoints = rules.public.len();
+            let etag_received = etag.is_some();
+
+            cache.set_versioned(rules, etag);
+
+            info!(
+                roles,
+                endpoints,
+                public_endpoints,
+                etag_received,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "rules refreshed"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -73,6 +127,7 @@ where
     spawn_every("rules", period, move || {
         let cache = Arc::clone(&cache);
         let source = Arc::clone(&source);
+
         async move {
             let _ = refresh(&cache, &*source).await;
         }
@@ -81,19 +136,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::Endpoint;
     use super::*;
-    use crate::rbac::model::Endpoint; // ПОДСТРОЙ путь
     use axum::http::Method;
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ---------- хелперы ----------
 
-    /// RuleSet с одной ролью и одним правилом
     fn rules(role: &str, method: &str, path: &str) -> RuleSet {
-        let ep = Endpoint::new(method, path).unwrap();
+        let endpoint = Endpoint::new(method, path).unwrap();
+
         let mut roles = HashMap::new();
-        roles.insert(role.to_string(), vec![ep]);
+        roles.insert(role.to_string(), vec![endpoint]);
+
         RuleSet {
             roles,
             public: vec![],
@@ -108,18 +165,34 @@ mod tests {
         RulesSourceError::Http(message.to_string())
     }
 
+    fn modified(rules: RuleSet, etag: &str) -> RulesUpdate {
+        RulesUpdate::Modified {
+            rules,
+            etag: Some(etag.to_string()),
+        }
+    }
+
+    /// Источник без `ETag`: тело есть, валидатора нет.
+    fn modified_without_etag(rules: RuleSet) -> RulesUpdate {
+        RulesUpdate::Modified { rules, etag: None }
+    }
+
+    // ---------- FakeSource ----------
+
     struct FakeSource {
-        queue: Arc<Mutex<VecDeque<Result<RuleSet, RulesSourceError>>>>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
+        queue: Arc<Mutex<VecDeque<Result<RulesUpdate, RulesSourceError>>>>,
+        calls: Arc<AtomicUsize>,
         notify: Arc<tokio::sync::Notify>,
+        request_etags: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     impl FakeSource {
-        fn new(items: Vec<Result<RuleSet, RulesSourceError>>) -> Self {
+        fn new(items: Vec<Result<RulesUpdate, RulesSourceError>>) -> Self {
             Self {
                 queue: Arc::new(Mutex::new(VecDeque::from(items))),
-                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                calls: Arc::new(AtomicUsize::new(0)),
                 notify: Arc::new(tokio::sync::Notify::new()),
+                request_etags: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -127,7 +200,7 @@ mod tests {
             loop {
                 let notified = self.notify.notified();
 
-                if self.calls.load(std::sync::atomic::Ordering::SeqCst) >= expected {
+                if self.calls.load(Ordering::SeqCst) >= expected {
                     return;
                 }
 
@@ -139,17 +212,23 @@ mod tests {
     impl Clone for FakeSource {
         fn clone(&self) -> Self {
             Self {
-                queue: self.queue.clone(),
-                calls: self.calls.clone(),
-                notify: self.notify.clone(),
+                queue: Arc::clone(&self.queue),
+                calls: Arc::clone(&self.calls),
+                notify: Arc::clone(&self.notify),
+                request_etags: Arc::clone(&self.request_etags),
             }
         }
     }
 
     impl RulesSource for FakeSource {
-        async fn load(&self) -> Result<RuleSet, RulesSourceError> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async fn load(&self, etag: Option<&str>) -> Result<RulesUpdate, RulesSourceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             self.notify.notify_one();
+
+            self.request_etags
+                .lock()
+                .unwrap()
+                .push(etag.map(str::to_owned));
 
             self.queue
                 .lock()
@@ -163,53 +242,59 @@ mod tests {
 
     #[test]
     fn new_cache_is_empty() {
-        let c = RulesCache::default();
-        assert!(!c.is_loaded());
-        assert!(c.get().is_none());
+        let cache = RulesCache::default();
+
+        assert!(!cache.is_loaded());
+        assert!(cache.get().is_none());
     }
 
     #[test]
     fn default_cache_is_empty() {
-        let c = RulesCache::default();
-        assert!(!c.is_loaded());
-        assert!(c.get().is_none());
+        let cache = RulesCache::default();
+
+        assert!(!cache.is_loaded());
+        assert!(cache.get().is_none());
     }
 
     #[test]
     fn set_makes_cache_loaded() {
-        let c = RulesCache::default();
-        c.set(rules("user", "GET", "/a"));
-        assert!(c.is_loaded());
+        let cache = RulesCache::default();
+        cache.set(rules("user", "GET", "/a"));
 
-        let snap = c.get().expect("после set должен быть снимок");
-        assert!(allowed(&snap, "user", &Method::GET, "/a"));
-        assert!(!allowed(&snap, "user", &Method::GET, "/b"));
+        assert!(cache.is_loaded());
+
+        let snapshot = cache.get().expect("после set должен быть снимок");
+
+        assert!(allowed(&snapshot, "user", &Method::GET, "/a"));
+        assert!(!allowed(&snapshot, "user", &Method::GET, "/b"));
     }
 
     #[test]
     fn get_returns_same_allocation() {
-        let c = RulesCache::default();
-        c.set(rules("user", "GET", "/a"));
+        let cache = RulesCache::default();
+        cache.set(rules("user", "GET", "/a"));
 
-        let a = c.get().unwrap();
-        let b = c.get().unwrap();
-        assert!(Arc::ptr_eq(&a, &b), "get() не должен копировать RuleSet");
+        let first = cache.get().unwrap();
+        let second = cache.get().unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
     fn set_replaces_snapshot_and_old_holders_keep_old() {
-        let c = RulesCache::default();
-        c.set(rules("user", "GET", "/old"));
-        let old = c.get().unwrap();
+        let cache = RulesCache::default();
 
-        c.set(rules("user", "GET", "/new"));
-        let new = c.get().unwrap();
+        cache.set(rules("user", "GET", "/old"));
+        let old = cache.get().unwrap();
+
+        cache.set(rules("user", "GET", "/new"));
+        let new = cache.get().unwrap();
 
         assert!(!Arc::ptr_eq(&old, &new));
-        // тот, кто взял снимок раньше, видит старые правила
+
         assert!(allowed(&old, "user", &Method::GET, "/old"));
         assert!(!allowed(&old, "user", &Method::GET, "/new"));
-        // новые читатели видят новые
+
         assert!(allowed(&new, "user", &Method::GET, "/new"));
         assert!(!allowed(&new, "user", &Method::GET, "/old"));
     }
@@ -221,13 +306,15 @@ mod tests {
 
         let readers: Vec<_> = (0..4)
             .map(|_| {
-                let c = Arc::clone(&cache);
+                let cache = Arc::clone(&cache);
+
                 std::thread::spawn(move || {
                     for _ in 0..1_000 {
-                        let snap = c.get().expect("снимок загружен");
-                        // снимок целиком старый (/a) или целиком новый (/b), смеси не бывает
-                        let a = allowed(&snap, "user", &Method::GET, "/a");
-                        let b = allowed(&snap, "user", &Method::GET, "/b");
+                        let snapshot = cache.get().expect("снимок загружен");
+
+                        let a = allowed(&snapshot, "user", &Method::GET, "/a");
+                        let b = allowed(&snapshot, "user", &Method::GET, "/b");
+
                         assert_ne!(a, b);
                     }
                 })
@@ -235,36 +322,112 @@ mod tests {
             .collect();
 
         for i in 0..200 {
-            let p = if i % 2 == 0 { "/b" } else { "/a" };
-            cache.set(rules("user", "GET", p));
+            let path = if i % 2 == 0 { "/b" } else { "/a" };
+            cache.set(rules("user", "GET", path));
         }
-        for r in readers {
-            r.join().unwrap();
+
+        for reader in readers {
+            reader.join().unwrap();
         }
     }
 
     // ---------- refresh ----------
 
     #[tokio::test]
+    async fn refresh_does_not_replace_snapshot_when_not_modified() {
+        let cache = RulesCache::default();
+
+        let source = FakeSource::new(vec![
+            Ok(modified(rules("user", "GET", "/v1"), "\"v1\"")),
+            Ok(RulesUpdate::NotModified),
+        ]);
+
+        refresh(&cache, &source).await.unwrap();
+
+        let before = cache.get().unwrap();
+
+        refresh(&cache, &source).await.unwrap();
+
+        let after = cache.get().unwrap();
+
+        assert!(Arc::ptr_eq(&before, &after));
+
+        assert_eq!(
+            *source.request_etags.lock().unwrap(),
+            vec![None, Some("\"v1\"".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_applies_body_when_etag_is_unchanged() {
+        let cache = RulesCache::default();
+
+        let source = FakeSource::new(vec![
+            Ok(modified(rules("user", "GET", "/v1"), "\"v1\"")),
+            Ok(modified(rules("user", "GET", "/different"), "\"v1\"")),
+        ]);
+
+        refresh(&cache, &source).await.unwrap();
+
+        let before = cache.get().unwrap();
+
+        refresh(&cache, &source).await.unwrap();
+
+        let after = cache.get().unwrap();
+
+        // 200 — это всегда новое тело, даже если ETag не поменялся:
+        // доверять ETag вместо тела нельзя, источник может его не обновлять.
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(allowed(&after, "user", &Method::GET, "/different"));
+        assert!(!allowed(&after, "user", &Method::GET, "/v1"));
+    }
+
+    #[tokio::test]
+    async fn refresh_applies_rules_from_source_without_etag() {
+        let cache = RulesCache::default();
+
+        let source = FakeSource::new(vec![
+            Ok(modified_without_etag(rules("user", "GET", "/v1"))),
+            Ok(modified_without_etag(rules("user", "GET", "/v2"))),
+        ]);
+
+        refresh(&cache, &source).await.unwrap();
+
+        assert!(allowed(&cache.get().unwrap(), "user", &Method::GET, "/v1"));
+        assert_eq!(cache.etag(), None);
+
+        refresh(&cache, &source).await.unwrap();
+
+        assert!(allowed(&cache.get().unwrap(), "user", &Method::GET, "/v2"));
+        assert_eq!(cache.etag(), None);
+
+        // Без ETag условный GET невозможен: оба раза запрос полный.
+        assert_eq!(*source.request_etags.lock().unwrap(), vec![None, None]);
+    }
+
+    #[tokio::test]
     async fn refresh_publishes_rules_on_success() {
         let cache = RulesCache::default();
-        let src = FakeSource::new(vec![Ok(rules("user", "GET", "/a"))]);
 
-        assert!(refresh(&cache, &src).await.is_ok());
+        let source = FakeSource::new(vec![Ok(modified(rules("user", "GET", "/a"), "\"v1\""))]);
+
+        assert!(refresh(&cache, &source).await.is_ok());
 
         assert!(cache.is_loaded());
-        let snap = cache.get().unwrap();
-        assert!(allowed(&snap, "user", &Method::GET, "/a"));
+
+        let snapshot = cache.get().unwrap();
+        assert!(allowed(&snapshot, "user", &Method::GET, "/a"));
+        assert_eq!(cache.etag().as_deref(), Some("\"v1\""));
     }
 
     #[tokio::test]
     async fn refresh_error_on_empty_cache_keeps_it_empty() {
         let cache = RulesCache::default();
-        let src = FakeSource::new(vec![Err(error("boom"))]);
+        let source = FakeSource::new(vec![Err(error("boom"))]);
 
-        let err = refresh(&cache, &src).await.unwrap_err();
+        let err = refresh(&cache, &source).await.unwrap_err();
+
         assert_eq!(err.to_string(), "boom");
-
         assert!(!cache.is_loaded());
         assert!(cache.get().is_none());
     }
@@ -273,56 +436,108 @@ mod tests {
     async fn refresh_error_keeps_previous_snapshot() {
         let cache = RulesCache::default();
         cache.set(rules("user", "GET", "/old"));
+
         let before = cache.get().unwrap();
 
-        let src = FakeSource::new(vec![Err(error("boom"))]);
-        let err = refresh(&cache, &src).await.unwrap_err();
+        let source = FakeSource::new(vec![Err(error("boom"))]);
+
+        let err = refresh(&cache, &source).await.unwrap_err();
+
         assert_eq!(err.to_string(), "boom");
 
         let after = cache.get().unwrap();
-        assert!(
-            Arc::ptr_eq(&before, &after),
-            "снимок не должен меняться при ошибке"
-        );
+
+        assert!(Arc::ptr_eq(&before, &after));
         assert!(allowed(&after, "user", &Method::GET, "/old"));
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_etag_after_error() {
+        let cache = RulesCache::default();
+
+        let source = FakeSource::new(vec![
+            Ok(modified(rules("user", "GET", "/v1"), "\"v1\"")),
+            Err(error("boom")),
+            Ok(RulesUpdate::NotModified),
+        ]);
+
+        refresh(&cache, &source).await.unwrap();
+        assert!(refresh(&cache, &source).await.is_err());
+
+        // Ошибка не должна сбрасывать ETag: следующий тик обязан
+        // спросить источник условно, тем же валидатором.
+        assert_eq!(cache.etag().as_deref(), Some("\"v1\""));
+
+        refresh(&cache, &source).await.unwrap();
+
+        assert_eq!(
+            *source.request_etags.lock().unwrap(),
+            vec![None, Some("\"v1\"".into()), Some("\"v1\"".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_resets_etag() {
+        let cache = RulesCache::default();
+
+        let source = FakeSource::new(vec![Ok(modified(rules("user", "GET", "/v1"), "\"v1\""))]);
+
+        refresh(&cache, &source).await.unwrap();
+        assert!(cache.etag().is_some());
+
+        cache.set(rules("user", "GET", "/manual"));
+
+        // Снимок, положенный снаружи, не связан с версией источника:
+        // следующий рефреш обязан быть полным.
+        assert_eq!(cache.etag(), None);
+        assert!(allowed(
+            &cache.get().unwrap(),
+            "user",
+            &Method::GET,
+            "/manual"
+        ));
     }
 
     #[tokio::test]
     async fn refresh_replaces_previous_snapshot() {
         let cache = RulesCache::default();
-        let src = FakeSource::new(vec![
-            Ok(rules("user", "GET", "/v1")),
-            Ok(rules("user", "GET", "/v2")),
+
+        let source = FakeSource::new(vec![
+            Ok(modified(rules("user", "GET", "/v1"), "\"v1\"")),
+            Ok(modified(rules("user", "GET", "/v2"), "\"v2\"")),
         ]);
 
-        refresh(&cache, &src).await.unwrap();
-        refresh(&cache, &src).await.unwrap();
+        refresh(&cache, &source).await.unwrap();
+        refresh(&cache, &source).await.unwrap();
 
-        let snap = cache.get().unwrap();
-        assert!(allowed(&snap, "user", &Method::GET, "/v2"));
-        assert!(!allowed(&snap, "user", &Method::GET, "/v1"));
+        let snapshot = cache.get().unwrap();
+
+        assert!(allowed(&snapshot, "user", &Method::GET, "/v2"));
+        assert!(!allowed(&snapshot, "user", &Method::GET, "/v1"));
+        assert_eq!(cache.etag().as_deref(), Some("\"v2\""));
     }
 
     #[tokio::test]
     async fn refresh_recovers_after_error() {
         let cache = RulesCache::default();
-        let src = FakeSource::new(vec![
+
+        let source = FakeSource::new(vec![
             Err(error("temporary")),
-            Ok(rules("user", "GET", "/a")),
+            Ok(modified(rules("user", "GET", "/a"), "\"v1\"")),
         ]);
 
-        assert!(refresh(&cache, &src).await.is_err());
+        assert!(refresh(&cache, &source).await.is_err());
         assert!(!cache.is_loaded());
 
-        assert!(refresh(&cache, &src).await.is_ok());
+        assert!(refresh(&cache, &source).await.is_ok());
         assert!(cache.is_loaded());
     }
 
     #[tokio::test]
     async fn load_returns_ready_cache() {
-        let src = FakeSource::new(vec![Ok(rules("user", "GET", "/a"))]);
+        let source = FakeSource::new(vec![Ok(modified(rules("user", "GET", "/a"), "\"v1\""))]);
 
-        let cache = RulesCache::load(&src).await.unwrap();
+        let cache = RulesCache::load(&source).await.unwrap();
 
         assert!(cache.is_loaded());
         assert!(allowed(&cache.get().unwrap(), "user", &Method::GET, "/a"));
@@ -330,13 +545,25 @@ mod tests {
 
     #[tokio::test]
     async fn load_returns_error_instead_of_empty_cache() {
-        let src = FakeSource::new(vec![Err(error("boom"))]);
+        let source = FakeSource::new(vec![Err(error("boom"))]);
 
-        let err = RulesCache::load(&src)
+        let err = RulesCache::load(&source)
             .await
             .err()
             .expect("load should return an error");
+
         assert_eq!(err.to_string(), "boom");
+    }
+
+    #[tokio::test]
+    async fn refresh_returns_error_when_not_modified_without_snapshot() {
+        let cache = RulesCache::default();
+        let source = FakeSource::new(vec![Ok(RulesUpdate::NotModified)]);
+
+        let err = refresh(&cache, &source).await.unwrap_err();
+
+        assert!(matches!(err, RulesSourceError::NotModifiedWithoutSnapshot));
+        assert!(!cache.is_loaded());
     }
 
     #[tokio::test(start_paused = true)]
@@ -345,38 +572,40 @@ mod tests {
 
         let cache = Arc::new(RulesCache::default());
         let period = Duration::from_secs(10);
+
         let source = FakeSource::new(vec![
-            Ok(rules("user", "GET", "/v1")),
-            Ok(rules("user", "GET", "/v2")),
+            Ok(modified(rules("user", "GET", "/v1"), "\"v1\"")),
+            Ok(modified(rules("user", "GET", "/v2"), "\"v2\"")),
             Err(error("source unavailable")),
         ]);
 
         // Начальная загрузка: v1.
         refresh(&cache, &source).await.unwrap();
 
-        let snap = cache.get().unwrap();
-        assert!(allowed(&snap, "user", &Method::GET, "/v1"));
+        let snapshot = cache.get().unwrap();
+        assert!(allowed(&snapshot, "user", &Method::GET, "/v1"));
 
-        let task = spawn_refresh_loop(cache.clone(), Arc::new(source.clone()), period);
+        let task = spawn_refresh_loop(Arc::clone(&cache), Arc::new(source.clone()), period);
 
-        // Даём фоновой задаче обработать первый тик интервала.
         tokio::task::yield_now().await;
 
         // Первое обновление: v2.
         advance(period).await;
         source.wait_for_calls(2).await;
 
-        let snap = cache.get().unwrap();
-        assert!(allowed(&snap, "user", &Method::GET, "/v2"));
-        assert!(!allowed(&snap, "user", &Method::GET, "/v1"));
+        let snapshot = cache.get().unwrap();
+
+        assert!(allowed(&snapshot, "user", &Method::GET, "/v2"));
+        assert!(!allowed(&snapshot, "user", &Method::GET, "/v1"));
 
         // Второе обновление завершится ошибкой.
         advance(period).await;
         source.wait_for_calls(3).await;
 
-        let snap = cache.get().unwrap();
-        assert!(allowed(&snap, "user", &Method::GET, "/v2"));
-        assert!(!allowed(&snap, "user", &Method::GET, "/v1"));
+        let snapshot = cache.get().unwrap();
+
+        assert!(allowed(&snapshot, "user", &Method::GET, "/v2"));
+        assert!(!allowed(&snapshot, "user", &Method::GET, "/v1"));
 
         task.abort();
     }

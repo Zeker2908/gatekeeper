@@ -1,10 +1,10 @@
-use crate::http_client::HttpClient;
+use crate::http_client::{ConditionalTextResponse, HttpClient};
 use crate::rbac::model::{Endpoint, RuleSet, RulesError};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::future::Future;
 use thiserror::Error;
 
-/// Ошибки загрузки и разбора правил из внешнего источника.
 #[derive(Debug, Error)]
 pub enum RulesSourceError {
     #[error("{0}")]
@@ -18,6 +18,9 @@ pub enum RulesSourceError {
 
     #[error("rules source returned no rules")]
     Empty,
+
+    #[error("rules source returned 304 without a cached snapshot")]
+    NotModifiedWithoutSnapshot,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +36,14 @@ pub struct RulesDto {
 pub struct EndpointDto {
     pub method: String,
     pub path: String,
+}
+
+pub enum RulesUpdate {
+    NotModified,
+    Modified {
+        rules: RuleSet,
+        etag: Option<String>,
+    },
 }
 
 impl TryFrom<RulesDto> for RuleSet {
@@ -52,9 +63,9 @@ impl TryFrom<RulesDto> for RuleSet {
 
             let mut parsed = Vec::with_capacity(endpoints.len());
 
-            for (index, ep) in endpoints.into_iter().enumerate() {
+            for (index, endpoint) in endpoints.into_iter().enumerate() {
                 parsed.push(
-                    Endpoint::new(&ep.method, &ep.path).map_err(|source| {
+                    Endpoint::new(&endpoint.method, &endpoint.path).map_err(|source| {
                         RulesError::InvalidRule {
                             role: role.clone(),
                             index,
@@ -71,8 +82,8 @@ impl TryFrom<RulesDto> for RuleSet {
             .public
             .into_iter()
             .enumerate()
-            .map(|(index, ep)| {
-                Endpoint::new(&ep.method, &ep.path)
+            .map(|(index, endpoint)| {
+                Endpoint::new(&endpoint.method, &endpoint.path)
                     .map_err(|source| RulesError::InvalidPublicRule { index, source })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -82,7 +93,10 @@ impl TryFrom<RulesDto> for RuleSet {
 }
 
 pub trait RulesSource: Send + Sync {
-    fn load(&self) -> impl Future<Output = Result<RuleSet, RulesSourceError>> + Send;
+    fn load<'a>(
+        &'a self,
+        etag: Option<&'a str>,
+    ) -> impl Future<Output = Result<RulesUpdate, RulesSourceError>> + Send + 'a;
 }
 
 pub struct HttpRulesSource {
@@ -97,20 +111,27 @@ impl HttpRulesSource {
 }
 
 impl RulesSource for HttpRulesSource {
-    async fn load(&self) -> Result<RuleSet, RulesSourceError> {
-        let body = self
+    async fn load(&self, etag: Option<&str>) -> Result<RulesUpdate, RulesSourceError> {
+        let response = self
             .http
-            .get_text("rules source", &self.url)
+            .get_text_conditional("rules source", &self.url, etag)
             .await
             .map_err(RulesSourceError::Http)?;
 
-        parse_rules(&body)
+        match response {
+            ConditionalTextResponse::NotModified => Ok(RulesUpdate::NotModified),
+
+            ConditionalTextResponse::Modified { body, etag } => {
+                let rules = parse_rules(&body)?;
+
+                Ok(RulesUpdate::Modified { rules, etag })
+            }
+        }
     }
 }
 
 fn parse_rules(body: &str) -> Result<RuleSet, RulesSourceError> {
     let dto = serde_json::from_str::<RulesDto>(body)?;
-
     let rules = RuleSet::try_from(dto)?;
 
     if rules.roles.is_empty() {
@@ -140,15 +161,14 @@ mod tests {
             public,
             rules: rules
                 .into_iter()
-                .map(|(role, eps)| (role.to_string(), eps))
+                .map(|(role, endpoints)| (role.to_string(), endpoints))
                 .collect(),
         }
     }
 
-    /// Достаёт текст ошибки, не требуя `Debug`/`PartialEq` у значения
-    fn err_of<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
-        match r {
-            Err(e) => e.to_string(),
+    fn err_of<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
+        match result {
+            Err(error) => error.to_string(),
             Ok(_) => panic!("expected Err, got Ok"),
         }
     }
@@ -157,7 +177,7 @@ mod tests {
 
     #[test]
     fn should_group_rules_by_role() {
-        let d = dto(
+        let dto = dto(
             vec![],
             vec![
                 ("admin", vec![ep("GET", "/users"), ep("DELETE", "/users")]),
@@ -165,7 +185,7 @@ mod tests {
             ],
         );
 
-        let result = RuleSet::try_from(d).unwrap();
+        let result = RuleSet::try_from(dto).unwrap();
 
         assert_eq!(result.roles.len(), 2);
         assert_eq!(result.roles["admin"].len(), 2);
@@ -174,12 +194,12 @@ mod tests {
 
     #[test]
     fn should_keep_rule_order_within_role() {
-        let d = dto(
+        let dto = dto(
             vec![],
             vec![("admin", vec![ep("GET", "/a"), ep("GET", "/b")])],
         );
 
-        let result = RuleSet::try_from(d).unwrap();
+        let result = RuleSet::try_from(dto).unwrap();
         let admin = &result.roles["admin"];
 
         assert!(admin[0].matches(&Method::GET, "/a"));
@@ -199,7 +219,7 @@ mod tests {
 
     #[test]
     fn should_include_role_and_rule_index_in_endpoint_error() {
-        let d = dto(
+        let dto = dto(
             vec![],
             vec![
                 ("admin", vec![ep("GET", "/users")]),
@@ -207,7 +227,7 @@ mod tests {
             ],
         );
 
-        let error = err_of(RuleSet::try_from(d));
+        let error = err_of(RuleSet::try_from(dto));
 
         assert!(error.contains(r#"role "user", rule #1"#), "got: {error}");
         assert!(error.contains("invalid method"), "got: {error}");
@@ -215,8 +235,7 @@ mod tests {
 
     #[test]
     fn should_count_rule_index_per_role() {
-        // у user это первое правило, поэтому #0, а не сквозной номер
-        let d = dto(
+        let dto = dto(
             vec![],
             vec![
                 ("admin", vec![ep("GET", "/users")]),
@@ -224,7 +243,7 @@ mod tests {
             ],
         );
 
-        let error = err_of(RuleSet::try_from(d));
+        let error = err_of(RuleSet::try_from(dto));
 
         assert!(error.contains(r#"role "user", rule #0"#), "got: {error}");
         assert!(error.contains("must start with '/'"), "got: {error}");
@@ -238,7 +257,6 @@ mod tests {
         assert!(result.public.is_empty());
     }
 
-    /// Фиксирует ТЕКУЩЕЕ поведение: роль без правил в `roles` не попадает.
     #[test]
     fn role_without_endpoints_is_not_stored() {
         let result = RuleSet::try_from(dto(vec![], vec![("viewer", vec![])])).unwrap();
@@ -250,29 +268,29 @@ mod tests {
 
     #[test]
     fn should_collect_public_endpoints() {
-        let d = dto(
+        let dto = dto(
             vec![ep("GET", "/health/live"), ep("*", "/static/**")],
             vec![("admin", vec![ep("GET", "/users")])],
         );
 
-        let result = RuleSet::try_from(d).unwrap();
+        let result = RuleSet::try_from(dto).unwrap();
 
         assert_eq!(result.public.len(), 2);
         assert!(result.public[0].matches(&Method::GET, "/health/live"));
         assert!(result.public[1].matches(&Method::POST, "/static/a/b"));
-        // публичные правила не смешиваются с ролями
+
         assert_eq!(result.roles.len(), 1);
         assert_eq!(result.roles["admin"].len(), 1);
     }
 
     #[test]
     fn should_return_error_with_index_for_invalid_public_rule() {
-        let d = dto(
+        let dto = dto(
             vec![ep("GET", "/ok"), ep("GET", "a")],
             vec![("admin", vec![ep("GET", "/users")])],
         );
 
-        let error = err_of(RuleSet::try_from(d));
+        let error = err_of(RuleSet::try_from(dto));
 
         assert!(error.starts_with("public rule #1"), "got: {error}");
     }
@@ -300,9 +318,9 @@ mod tests {
     fn public_section_is_optional() {
         let json = r#"{"rules": {"admin": [{"method": "GET", "path": "/users"}]}}"#;
 
-        let d = from_str::<RulesDto>(json).unwrap();
+        let dto = from_str::<RulesDto>(json).unwrap();
 
-        assert!(d.public.is_empty());
+        assert!(dto.public.is_empty());
     }
 
     #[test]
@@ -399,9 +417,9 @@ mod tests {
     #[test]
     fn should_return_error_for_empty_or_blank_role() {
         for role in ["", "   ", "\t"] {
-            let d = dto(vec![], vec![(role, vec![ep("GET", "/users")])]);
+            let dto = dto(vec![], vec![(role, vec![ep("GET", "/users")])]);
 
-            let error = err_of(RuleSet::try_from(d));
+            let error = err_of(RuleSet::try_from(dto));
 
             assert!(
                 error.contains(&format!("role {role:?} is empty")),
@@ -417,8 +435,6 @@ mod tests {
         assert_eq!(error, "rules source returned no rules");
     }
 
-    /// Фиксирует ТЕКУЩЕЕ поведение: набор только из `public` без ролей отвергается.
-    /// Если решишь это разрешить, поменяй проверку в parse_rules и этот тест.
     #[test]
     fn should_reject_public_only_without_roles() {
         let json = r#"{
@@ -437,22 +453,23 @@ mod tests {
     fn http_source_can_be_created() {
         let client = HttpClient::new().unwrap();
 
-        let _ = HttpRulesSource::new(client, "http://127.0.0.1:9000/rules.json".to_string());
+        let _source = HttpRulesSource::new(client, "http://127.0.0.1:9000/rules.json".to_string());
     }
 
-    /// Регрессия на утечку секрета: порт 1 на localhost закрыт, соединение отклоняется,
-    /// а токен из query не должен попасть в текст ошибки.
     #[tokio::test]
     async fn load_error_does_not_leak_url() {
         let client = HttpClient::new().unwrap();
-        let src = HttpRulesSource::new(client, "http://127.0.0.1:1/rules?token=SECRET".to_string());
 
-        let error = err_of(src.load().await);
+        let source =
+            HttpRulesSource::new(client, "http://127.0.0.1:1/rules?token=SECRET".to_string());
+
+        let error = err_of(source.load(None).await);
 
         assert!(
             error.contains("rules source request failed"),
             "got: {error}"
         );
+
         assert!(
             !error.contains("SECRET"),
             "URL просочился в ошибку: {error}"
@@ -462,11 +479,11 @@ mod tests {
     #[test]
     fn should_parse_new_format_and_match_public_endpoints() {
         let json = r#"{
-        "public": [{"method": "POST", "path": "/auth/login"}],
-        "rules": {
-            "admin": [{"method": "GET", "path": "/api/users"}]
-        }
-    }"#;
+            "public": [{"method": "POST", "path": "/auth/login"}],
+            "rules": {
+                "admin": [{"method": "GET", "path": "/api/users"}]
+            }
+        }"#;
 
         let rules = parse_rules(json).unwrap();
 
@@ -478,10 +495,10 @@ mod tests {
     #[test]
     fn should_parse_rules_without_public_field() {
         let json = r#"{
-        "rules": {
-            "admin": [{"method": "GET", "path": "/users"}]
-        }
-    }"#;
+            "rules": {
+                "admin": [{"method": "GET", "path": "/users"}]
+            }
+        }"#;
 
         let rules = parse_rules(json).unwrap();
 
@@ -510,14 +527,14 @@ mod tests {
     #[test]
     fn should_reject_unknown_field_in_endpoint_dto() {
         let json = r#"{
-        "rules": {
-            "admin": [{
-                "method": "GET",
-                "path": "/users",
-                "effect": "ALLOW"
-            }]
-        }
-    }"#;
+            "rules": {
+                "admin": [{
+                    "method": "GET",
+                    "path": "/users",
+                    "effect": "ALLOW"
+                }]
+            }
+        }"#;
 
         assert!(from_str::<RulesDto>(json).is_err());
     }
@@ -525,14 +542,14 @@ mod tests {
     #[test]
     fn should_reject_legacy_role_field_in_rule() {
         let json = r#"{
-        "rules": {
-            "admin": [{
-                "role": "admin",
-                "method": "GET",
-                "path": "/users"
-            }]
-        }
-    }"#;
+            "rules": {
+                "admin": [{
+                    "role": "admin",
+                    "method": "GET",
+                    "path": "/users"
+                }]
+            }
+        }"#;
 
         assert!(from_str::<RulesDto>(json).is_err());
     }
@@ -540,10 +557,10 @@ mod tests {
     #[test]
     fn should_reject_role_instead_of_rules_field() {
         let json = r#"{
-        "role": {
-            "admin": [{"method": "GET", "path": "/users"}]
-        }
-    }"#;
+            "role": {
+                "admin": [{"method": "GET", "path": "/users"}]
+            }
+        }"#;
 
         assert!(from_str::<RulesDto>(json).is_err());
     }
