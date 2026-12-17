@@ -188,7 +188,9 @@ pub fn prepare_headers(
 ) -> Result<(), String> {
     remove_hop_by_hop(headers);
     headers.remove(header::HOST);
-    headers.remove(header::AUTHORIZATION);
+    if claims.is_some() {
+        headers.remove(header::AUTHORIZATION);
+    }
     headers.remove(USER_ID);
     headers.remove(USER_ROLES);
     headers.remove(REAL_IP);
@@ -467,6 +469,36 @@ mod tests {
         ] {
             assert!(headers.get(name).is_none(), "header {name} was not removed");
         }
+    }
+
+    #[test]
+    fn prepare_headers_preserves_authorization_without_claims() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+
+        prepare_headers(&mut headers, None, None).unwrap();
+
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            "Basic dXNlcjpwYXNz"
+        );
+    }
+
+    #[test]
+    fn prepare_headers_removes_authorization_with_claims() {
+        let claims = claims("user-123", &["admin"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer token"),
+        );
+
+        prepare_headers(&mut headers, Some(&claims), None).unwrap();
+
+        assert!(headers.get(header::AUTHORIZATION).is_none());
     }
 
     #[test]
