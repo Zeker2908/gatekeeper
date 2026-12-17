@@ -89,8 +89,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn key() -> VerifyKey {
-        JwtValidator::new("test-issuer", "test-audience")
-            .bind(Algorithm::HS256, DecodingKey::from_secret(b"test-secret"))
+        JwtValidator::new("test-issuer", "test-audience").bind(
+            Algorithm::HS256,
+            DecodingKey::from_secret(b"test-secret").unwrap(),
+        )
     }
 
     fn keys(kid: &str) -> HashMap<String, VerifyKey> {

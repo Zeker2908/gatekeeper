@@ -84,7 +84,7 @@ mod tests {
             aud: AUDIENCE.into(),
         };
 
-        encode(&header, &claims, &EncodingKey::from_secret(SECRET)).unwrap()
+        encode(&header, &claims, &EncodingKey::from_secret(SECRET).unwrap()).unwrap()
     }
 
     fn bearer(token: &str) -> String {
@@ -114,7 +114,7 @@ mod tests {
         jwks_cache.set(HashMap::from([(
             KID.to_string(),
             JwtValidator::new(ISSUER, AUDIENCE)
-                .bind(Algorithm::HS256, DecodingKey::from_secret(SECRET)),
+                .bind(Algorithm::HS256, DecodingKey::from_secret(SECRET).unwrap()),
         )]));
 
         AppState {

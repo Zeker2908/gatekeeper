@@ -135,7 +135,7 @@ mod tests {
         let mut header = Header::new(alg);
         header.kid = kid.map(str::to_string);
 
-        encode(&header, &claims, &EncodingKey::from_secret(secret)).unwrap()
+        encode(&header, &claims, &EncodingKey::from_secret(secret).unwrap()).unwrap()
     }
 
     fn token(roles: &[&str]) -> String {
@@ -151,7 +151,7 @@ mod tests {
         cache.set(HashMap::from([(
             KID.to_string(),
             JwtValidator::new(ISSUER, AUDIENCE)
-                .bind(Algorithm::HS256, DecodingKey::from_secret(SECRET)),
+                .bind(Algorithm::HS256, DecodingKey::from_secret(SECRET).unwrap()),
         )]));
         cache
     }

@@ -107,13 +107,14 @@ mod tests {
         encode(
             &Header::new(alg),
             &claims,
-            &EncodingKey::from_secret(SECRET),
+            &EncodingKey::from_secret(SECRET).unwrap(),
         )
         .unwrap()
     }
 
     fn validator() -> VerifyKey {
-        JwtValidator::new(ISSUER, AUDIENCE).bind(Algorithm::HS256, DecodingKey::from_secret(SECRET))
+        JwtValidator::new(ISSUER, AUDIENCE)
+            .bind(Algorithm::HS256, DecodingKey::from_secret(SECRET).unwrap())
     }
 
     fn valid_token() -> String {
@@ -199,7 +200,7 @@ mod tests {
     fn jwt_validator_rejects_invalid_signature() {
         let key = JwtValidator::new(ISSUER, AUDIENCE).bind(
             Algorithm::HS256,
-            DecodingKey::from_secret(b"another-secret"),
+            DecodingKey::from_secret(b"another-secret").unwrap(),
         );
 
         assert!(key.validate(&bearer_token(&valid_token())).is_err());
@@ -242,7 +243,7 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(SECRET),
+            &EncodingKey::from_secret(SECRET).unwrap(),
         )
         .unwrap();
 
@@ -269,7 +270,7 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(SECRET),
+            &EncodingKey::from_secret(SECRET).unwrap(),
         )
         .unwrap();
 
