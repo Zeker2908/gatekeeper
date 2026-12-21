@@ -8,17 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// Снимок правил и ETag, с которым он был получен.
-///
-/// Правила и ETag лежат раздельно: горячий путь (`get`, вызов на каждый
-/// запрос) читает только правила и не платит за клонирование обёртки с ETag.
-/// Пара остаётся согласованной, потому что писать в неё может только
-/// `refresh`, и только держа `refresh_lock`.
 #[derive(Default)]
 pub struct RulesCache {
     rules: ArcSwapOption<RuleSet>,
     etag: ArcSwapOption<String>,
-    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl RulesCache {
@@ -40,9 +33,6 @@ impl RulesCache {
         self.etag.load_full().map(|etag| (*etag).clone())
     }
 
-    /// Только для тестов: в рантайме снимок ставит `refresh` вместе с ETag.
-    /// Публичный `set` без версии означал бы, что следующий рефреш пойдёт
-    /// без `If-None-Match` и заново скачает тело.
     #[cfg(test)]
     pub fn set(&self, rules: RuleSet) {
         self.set_versioned(rules, None);
@@ -58,8 +48,6 @@ pub async fn refresh<S: RulesSource>(
     cache: &RulesCache,
     source: &S,
 ) -> Result<(), RulesSourceError> {
-    let _guard = cache.refresh_lock.lock().await;
-
     let started = std::time::Instant::now();
     let current_etag = cache.etag();
 

@@ -63,7 +63,15 @@ async fn main() {
         return;
     }
 
-    let rules_source = HttpRulesSource::new(http.clone(), config.rules_url.clone());
+    let rules_source = HttpRulesSource::new(
+        http.clone(),
+        config.rules_url.clone(),
+        &config.upstream_service_name,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
     let jwks_source = HttpJwksSource::new(
         http.clone(),
         config.jwks_url.clone(),

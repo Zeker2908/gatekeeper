@@ -105,8 +105,23 @@ pub struct HttpRulesSource {
 }
 
 impl HttpRulesSource {
-    pub fn new(http: HttpClient, url: String) -> Self {
-        Self { http, url }
+    pub fn new(http: HttpClient, url: String, service_name: &str) -> Result<Self, String> {
+        if service_name.trim().is_empty() {
+            return Err("service name must not be empty".to_string());
+        }
+
+        let mut url = reqwest::Url::parse(&url).map_err(|e| format!("invalid rules URL: {e}"))?;
+
+        if url.query_pairs().any(|(key, _)| key == "service") {
+            return Err("rules URL must not contain the service query parameter".to_string());
+        }
+
+        url.query_pairs_mut().append_pair("service", service_name);
+
+        Ok(Self {
+            http,
+            url: url.into(),
+        })
     }
 }
 
@@ -453,15 +468,71 @@ mod tests {
     fn http_source_can_be_created() {
         let client = HttpClient::new().unwrap();
 
-        let _source = HttpRulesSource::new(client, "http://127.0.0.1:9000/rules.json".to_string());
+        let _source = HttpRulesSource::new(
+            client,
+            "http://127.0.0.1:9000/rules.json".to_string(),
+            "keymaster",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn http_source_rejects_blank_service_name() {
+        let client = HttpClient::new().unwrap();
+
+        for name in ["", "   ", "\t"] {
+            let error = err_of(HttpRulesSource::new(
+                client.clone(),
+                "http://127.0.0.1:9000/rules.json".to_string(),
+                name,
+            ));
+
+            assert!(
+                error.contains("service name must not be empty"),
+                "got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_source_rejects_service_query_param_in_url() {
+        let client = HttpClient::new().unwrap();
+
+        let error = err_of(HttpRulesSource::new(
+            client,
+            "http://127.0.0.1:9000/rules?service=users".to_string(),
+            "keymaster",
+        ));
+
+        assert!(
+            error.contains("must not contain the service query parameter"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn http_source_rejects_invalid_url() {
+        let client = HttpClient::new().unwrap();
+
+        let error = err_of(HttpRulesSource::new(
+            client,
+            "not a url".to_string(),
+            "keymaster",
+        ));
+
+        assert!(error.contains("invalid rules URL"), "got: {error}");
     }
 
     #[tokio::test]
     async fn load_error_does_not_leak_url() {
         let client = HttpClient::new().unwrap();
 
-        let source =
-            HttpRulesSource::new(client, "http://127.0.0.1:1/rules?token=SECRET".to_string());
+        let source = HttpRulesSource::new(
+            client,
+            "http://127.0.0.1:1/rules?token=SECRET".to_string(),
+            "keymaster",
+        )
+        .unwrap();
 
         let error = err_of(source.load(None).await);
 
@@ -474,6 +545,86 @@ mod tests {
             !error.contains("SECRET"),
             "URL просочился в ошибку: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn load_sends_encoded_service_query_and_revalidates_with_etag() {
+        use axum::{
+            Router,
+            extract::State,
+            http::{HeaderMap, StatusCode, Uri},
+            response::IntoResponse,
+            routing::get,
+        };
+        use std::sync::{Arc, Mutex};
+
+        type Captured = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+        async fn handler(
+            State(captured): State<Captured>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> impl IntoResponse {
+            let if_none_match = headers
+                .get(reqwest::header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+
+            captured
+                .lock()
+                .unwrap()
+                .push((uri.to_string(), if_none_match.clone()));
+
+            if if_none_match.as_deref() == Some("\"v1\"") {
+                return (StatusCode::NOT_MODIFIED, "").into_response();
+            }
+
+            (
+                StatusCode::OK,
+                [(reqwest::header::ETAG, "\"v1\"")],
+                r#"{"rules":{"admin":[{"method":"GET","path":"/users"}]}}"#,
+            )
+                .into_response()
+        }
+
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/rules", get(handler))
+            .with_state(captured.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = HttpClient::new().unwrap();
+        let source = HttpRulesSource::new(
+            client,
+            format!("http://{address}/rules?token=SECRET"),
+            "my service&x=1",
+        )
+        .unwrap();
+
+        let update = source.load(None).await.unwrap();
+        match update {
+            RulesUpdate::Modified { etag, .. } => assert_eq!(etag.as_deref(), Some("\"v1\"")),
+            RulesUpdate::NotModified => panic!("expected modified rules"),
+        }
+
+        let update = source.load(Some("\"v1\"")).await.unwrap();
+        assert!(matches!(update, RulesUpdate::NotModified));
+
+        server.abort();
+
+        let captured = captured.lock().unwrap();
+        let expected_uri = "/rules?token=SECRET&service=my+service%26x%3D1";
+
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].0, expected_uri);
+        assert_eq!(captured[0].1, None);
+        assert_eq!(captured[1].0, expected_uri);
+        assert_eq!(captured[1].1.as_deref(), Some("\"v1\""));
     }
 
     #[test]
